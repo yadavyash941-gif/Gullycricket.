@@ -1,0 +1,820 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Real-time Cricket Scorer with Roster</title>
+    <!-- Load Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Use Inter font family -->
+    <style>
+        body { font-family: 'Inter', sans-serif; }
+    </style>
+</head>
+<body class="bg-gray-100 min-h-screen">
+
+    <div id="app-container" class="p-4 md:p-8">
+        <!-- Application content will be rendered here -->
+    </div>
+
+    <script type="module">
+        // Import Firebase modules
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, onSnapshot, setDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // =================================================================
+        // --- Global Variables (Provided by Canvas Environment) ---
+        // =================================================================
+
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+
+        // User's requested Firebase configuration as a fallback.
+        const userProvidedConfig = {
+            apiKey: "AIzaSyCbeKfigcLxiywajpkS9wy5pM3ufHO32QE",
+            authDomain: "quick-scorer.firebaseapp.com",
+            projectId: "quick-scorer",
+            storageBucket: "quick-scorer.firebasestorage.app",
+            messagingSenderId: "756446135459",
+            appId: "1:756446135459:web:0d5be91802ec23faba2b16",
+            measurementId: "G-NMTWZ2LKSZ"
+        };
+        
+        // Prioritize the Canvas-provided configuration (__firebase_config) for successful authentication.
+        let firebaseConfig = userProvidedConfig;
+        if (typeof __firebase_config !== 'undefined' && __firebase_config) {
+            try {
+                // Parse the environment's configuration, which is necessary for Auth to work with the custom token.
+                firebaseConfig = JSON.parse(__firebase_config);
+            } catch (e) {
+                console.warn("Failed to parse Canvas-provided __firebase_config. Falling back to user config.", e);
+            }
+        }
+
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        // --- Firebase Setup ---
+        let db;
+        let auth;
+        let userId = null;
+        let matchDocRef = null;
+        let matchData = null;
+
+        if (Object.keys(firebaseConfig).length > 0) {
+            const app = initializeApp(firebaseConfig);
+            db = getFirestore(app);
+            auth = getAuth(app);
+        }
+        // =================================================================
+
+
+        // 1. Authentication and Initialization
+        async function setupFirebase() {
+            if (!auth || !db) {
+                console.error("Firebase is not configured correctly.");
+                document.getElementById('app-container').innerHTML = '<div class="p-10 text-center text-red-600 font-semibold">Firebase configuration error.</div>';
+                return;
+            }
+
+            try {
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+            } catch (error) {
+                console.error("Firebase Auth error:", error);
+            }
+
+            onAuthStateChanged(auth, (user) => {
+                if (user) {
+                    userId = user.uid;
+                } else {
+                    userId = crypto.randomUUID();
+                }
+                
+                // Set up the document reference after getting userId
+                const matchId = 'live-cricket-match';
+                // Store match data publicly so multiple users can score the same match
+                matchDocRef = doc(db, `artifacts/${appId}/public/data/matches`, matchId);
+                
+                // Start listening for data
+                setupDataListener();
+            });
+        }
+
+        // --- Initial Data Structure (Updated for two full rosters) ---
+        const getInitialMatchState = (team1Name, team2Name, team1Roster, team2Roster, initialStriker, initialNonStriker, initialBowler) => {
+            
+            // 1. Initial Batsmen (Must be from Team 1's roster)
+            const defaultBatsmen = [initialStriker, initialNonStriker];
+            
+            // 2. Initial Bowler (Must be from Team 2's roster)
+            const defaultBowler = initialBowler;
+
+            // 3. Initialize batting stats only for the *batting* team (Team 1)
+            const playerStats = team1Roster.reduce((acc, name) => {
+                acc[name] = { runs: 0, balls_faced: 0, fours: 0, sixs: 0, status: 'Not Out' }; 
+                return acc;
+            }, {});
+
+            // 4. Initialize bowling stats only for the *bowling* team (Team 2)
+            const bowlerStats = team2Roster.reduce((acc, name) => {
+                 // All players in the bowling team are available to bowl
+                acc[name] = { overs: 0, balls: 0, runs_conceded: 0, wickets_taken: 0 }; 
+                return acc;
+            }, {});
+
+            return {
+                team1: team1Name, team2: team2Name, 
+                team1_roster: team1Roster, 
+                team2_roster: team2Roster, // Store both rosters
+                
+                innings: 1, 
+                current_batting_team: team1Name, // Team 1 bats first
+                current_bowling_team: team2Name, // Team 2 bowls first
+
+                innings1_score: { score: 0, wickets: 0, overs: 0, balls: 0, extras: 0, target: null },
+                innings2_score: { score: 0, wickets: 0, overs: 0, balls: 0, extras: 0, target: null },
+                
+                current_batsmen: { striker: defaultBatsmen[0], non_striker: defaultBatsmen[1] },
+                current_bowler: defaultBowler, 
+                
+                last_over_runs: [], 
+                player_stats: playerStats,
+                bowler_stats: bowlerStats,
+                match_started: false,
+            };
+        };
+
+        // --- Helper Functions ---
+        const calculateSR = (runs, balls) => (balls > 0 ? ((runs / balls) * 100).toFixed(1) : '0.0');
+
+        function updateMatchData(newData) {
+            if (!matchDocRef) {
+                console.error("Match Document Reference is not available.");
+                return;
+            }
+            // Use setDoc to overwrite or create the document
+            setDoc(matchDocRef, newData).catch(error => {
+                console.error("Error updating match data:", error);
+            });
+        }
+        
+        // Custom message box function (Replaces alert())
+        function showMessageBox(message) {
+            const appContainer = document.getElementById('app-container');
+            let msgBox = document.getElementById('custom-message-box');
+
+            if (!msgBox) {
+                msgBox = document.createElement('div');
+                msgBox.id = 'custom-message-box';
+                msgBox.className = 'fixed top-4 left-1/2 transform -translate-x-1/2 z-50 p-4 bg-red-600 text-white font-semibold rounded-lg shadow-xl transition-opacity duration-300 opacity-0';
+                document.body.appendChild(msgBox);
+            }
+
+            msgBox.textContent = message;
+            msgBox.style.opacity = '1';
+
+            // Hide after 3 seconds
+            setTimeout(() => {
+                msgBox.style.opacity = '0';
+            }, 3000);
+        }
+
+        // 2. Real-time Data Listener
+        function setupDataListener() {
+            if (!matchDocRef) return;
+            
+            onSnapshot(matchDocRef, (docSnap) => {
+                if (docSnap.exists()) {
+                    matchData = docSnap.data();
+                } else {
+                    // Initialize if no match exists with default names
+                    const defaultT1Roster = ["Rohit", "Virat", "SKY", "Hardik", "Jadeja", "Pant", "Shami", "Bumrah", "Siraj", "Chahal", "Axar"];
+                    const defaultT2Roster = ["Babar", "Rizwan", "Fakhar", "Shadab", "Shaheen", "Naseem", "Haris", "Iftikhar", "Wasim", "Rauf", "Salman"];
+                    
+                    matchData = getInitialMatchState('India', 'Pakistan', defaultT1Roster, defaultT2Roster, defaultT1Roster[0], defaultT1Roster[1], defaultT2Roster[0]);
+                }
+                renderApp();
+            }, (error) => {
+                console.error("Firestore Snapshot error:", error);
+                document.getElementById('app-container').innerHTML = '<div class="p-10 text-center text-red-600 font-semibold">Error loading match data.</div>';
+            });
+        }
+        
+        // --- Core Scoring Logic (No changes needed here for the requested feature) ---
+        const currentInningsKey = () => matchData ? `innings${matchData.innings}_score` : null;
+
+        const swapStrikers = (data) => {
+            const temp = data.current_batsmen.striker;
+            data.current_batsmen.striker = data.current_batsmen.non_striker;
+            data.current_batsmen.non_striker = temp;
+            return data;
+        };
+
+        const finalizeOver = (currentData) => {
+            const data = { ...currentData };
+            const current = data[currentInningsKey()];
+            const bowlerName = data.current_bowler;
+            
+            current.overs += 1;
+            current.balls = 0;
+            
+            if (data.bowler_stats[bowlerName]) {
+                 data.bowler_stats[bowlerName].overs += 1;
+                 data.bowler_stats[bowlerName].balls = 0;
+            }
+
+            data.last_over_runs = [];
+            
+            return data;
+        };
+
+        function handleScoringAction(action) {
+            if (!matchData) return;
+
+            let data = { ...matchData };
+            const current = data[currentInningsKey()];
+            const strikerName = data.current_batsmen.striker;
+            const bowlerName = data.current_bowler;
+            
+            // Check if striker and bowler exist in stats (safety check)
+            const pStats = data.player_stats[strikerName] || {};
+            const bStats = data.bowler_stats[bowlerName] || {};
+            
+            let strikeSwap = false;
+            let eventCode = action; 
+
+            switch (action) {
+                case 'W':
+                    current.wickets += 1;
+                    current.balls += 1;
+                    bStats.wickets_taken = (bStats.wickets_taken || 0) + 1; // Safety for new bowler
+                    pStats.balls_faced = (pStats.balls_faced || 0) + 1;
+                    pStats.status = 'Out'; 
+                    bStats.balls = (bStats.balls || 0) + 1; // Safety for new bowler
+                    // Wicket is handled separately in handleWicket to prompt for replacement
+                    break;
+                case 'Wide':
+                    current.score += 1;
+                    current.extras += 1;
+                    bStats.runs_conceded = (bStats.runs_conceded || 0) + 1; // Safety for new bowler
+                    eventCode = 'Wd';
+                    break;
+                case 'NoBall':
+                    current.score += 1;
+                    current.extras += 1;
+                    bStats.runs_conceded = (bStats.runs_conceded || 0) + 1; // Safety for new bowler
+                    // No Ball does NOT count towards the 6 balls of an over
+                    strikeSwap = true;
+                    eventCode = 'Nb';
+                    break;
+                default: // Runs (0, 1, 2, 3, 4, 6)
+                    const runs = parseInt(action, 10);
+                    current.score += runs;
+                    current.balls += 1;
+                    bStats.balls = (bStats.balls || 0) + 1;
+                    pStats.runs = (pStats.runs || 0) + runs;
+                    pStats.balls_faced = (pStats.balls_faced || 0) + 1;
+                    bStats.runs_conceded = (bStats.runs_conceded || 0) + runs;
+                    
+                    if (runs === 4) pStats.fours = (pStats.fours || 0) + 1;
+                    if (runs === 6) pStats.sixs = (pStats.sixs || 0) + 1;
+                    if (runs % 2 !== 0 && runs !== 0) strikeSwap = true;
+                    break;
+            }
+
+            data.last_over_runs.push(eventCode);
+
+            if (strikeSwap) {
+                 data = swapStrikers(data);
+            }
+
+            if (current.balls >= 6 && action !== 'Wide' && action !== 'NoBall') { // Ensure regular balls count towards over
+                 data = finalizeOver(data);
+                 
+                 // If the last ball was even runs (no strikeSwap), swap them now for change of ends
+                 if (!strikeSwap) {
+                     data = swapStrikers(data);
+                 }
+            }
+
+            updateMatchData(data);
+        }
+        
+        function handleWicket() {
+            console.log(`WICKET! ${matchData.current_batsmen.striker} is OUT. Please select the new batsman.`);
+            handleScoringAction('W'); // Update core stats
+            showMessageBox("विकेट! नए बल्लेबाज को चुनें। (Wicket! Select New Batsman)");
+        }
+
+        function handleNextInnings() {
+            if (!matchData) return;
+            let data = { ...matchData };
+
+            if (data.innings === 1) {
+                // Prepare for Innings 2
+                const team1Score = data.innings1_score.score;
+                data.innings1_score.target = team1Score + 1; // Target for T2 to win
+
+                data.innings = 2;
+                
+                // SWAP TEAMS (Innings 2: Team 2 bats, Team 1 bowls)
+                data.current_batting_team = data.team2; 
+                data.current_bowling_team = data.team1;
+                
+                // Get Rosters for new setup
+                const newBattingRoster = data.team2_roster;
+                const newBowlingRoster = data.team1_roster;
+
+                data.last_over_runs = [];
+                
+                // 1. Reset/Initialize Batting Stats for the new batting team (T2)
+                data.player_stats = newBattingRoster.reduce((acc, name) => {
+                    acc[name] = { runs: 0, balls_faced: 0, fours: 0, sixs: 0, status: 'Not Out' }; 
+                    return acc;
+                }, {});
+
+                // 2. Initialize Bowling Stats for the new bowling team (T1)
+                data.bowler_stats = newBowlingRoster.reduce((acc, name) => {
+                    acc[name] = { overs: 0, balls: 0, runs_conceded: 0, wickets_taken: 0 }; 
+                    return acc;
+                }, {});
+
+
+                // 3. Set initial batsmen (first two from the new batting roster)
+                data.current_batsmen = { striker: newBattingRoster[0], non_striker: newBattingRoster[1] };
+                
+                // 4. Set initial bowler (first from the new bowling roster)
+                data.current_bowler = newBowlingRoster[0]; 
+
+                console.log(`Innings 1 complete! Target for ${data.current_batting_team} is ${team1Score + 1} runs.`);
+            } else {
+                console.log("Match Finished!");
+                data.match_started = false;
+            }
+            updateMatchData(data);
+        }
+        
+        // --- Helper function to update roster counts dynamically in setup screen ---
+        function updateRosterCount(id, count) {
+            const countSpan = document.getElementById(id);
+            if (countSpan) {
+                countSpan.textContent = `${count} (${count === 11 ? 'OK' : '11 आवश्यक'})`;
+                countSpan.classList.toggle('text-red-500', count !== 11);
+                countSpan.classList.toggle('text-green-500', count === 11);
+            }
+        }
+
+
+        // --- HTML Render Functions (Updated for 11-player rosters) ---
+
+        function renderMatchSetup() {
+            const container = document.getElementById('app-container');
+            container.innerHTML = `
+                <h1 class="text-3xl font-extrabold text-gray-900 mb-6 text-center">क्रिकेट स्कोरर ऐप (Cricket Scorer App)</h1>
+                <div class="p-4 bg-white shadow-lg rounded-xl max-w-lg mx-auto mb-8">
+                    <h2 class="text-xl font-bold text-gray-800 mb-4">मैच सेटअप (Match Setup)</h2>
+                    
+                    <!-- Team 1 Setup -->
+                    <div class="border p-4 rounded-lg mb-6 bg-blue-50 border-blue-200">
+                        <h3 class="text-lg font-semibold text-blue-600 mb-2">टीम 1 रोस्टर (Team 1 Roster)</h3>
+                        <label class="block mb-2 text-sm font-medium">टीम 1 का नाम (Batting First)</label>
+                        <input type="text" id="t1Name" value="India" class="w-full p-2 border border-gray-300 rounded-lg mb-3" />
+                        
+                        <label class="block mb-2 text-sm font-medium">11 खिलाड़ी (कॉमा से अलग करें) - <span id="t1Count" class="font-bold text-red-500">11 आवश्यक</span></label>
+                        <textarea id="t1RosterNames" class="w-full p-2 border border-gray-300 rounded-lg mb-4 h-28">Rohit, Virat, SKY, Hardik, Jadeja, Pant, Shami, Bumrah, Siraj, Chahal, Axar</textarea>
+                        
+                        <label class="block mb-1 text-sm font-medium">शुरुआती बल्लेबाज (Striker)</label>
+                        <input type="text" id="t1Striker" value="Rohit" class="w-full p-2 border border-gray-300 rounded-lg mb-2" />
+                        <label class="block mb-1 text-sm font-medium">शुरुआती बल्लेबाज (Non-Striker)</label>
+                        <input type="text" id="t1NonStriker" value="Virat" class="w-full p-2 border border-gray-300 rounded-lg" />
+                    </div>
+
+                    <!-- Team 2 Setup -->
+                    <div class="border p-4 rounded-lg mb-6 bg-red-50 border-red-200">
+                        <h3 class="text-lg font-semibold text-red-600 mb-2">टीम 2 रोस्टर (Team 2 Roster)</h3>
+                        <label class="block mb-2 text-sm font-medium">टीम 2 का नाम (Bowling First)</label>
+                        <input type="text" id="t2Name" value="Pakistan" class="w-full p-2 border border-gray-300 rounded-lg mb-3" />
+                        
+                        <label class="block mb-2 text-sm font-medium">11 खिलाड़ी (कॉमा से अलग करें) - <span id="t2Count" class="font-bold text-red-500">11 आवश्यक</span></label>
+                        <textarea id="t2RosterNames" class="w-full p-2 border border-gray-300 rounded-lg mb-4 h-28">Babar, Rizwan, Fakhar, Shadab, Shaheen, Naseem, Haris, Iftikhar, Wasim, Rauf, Salman</textarea>
+                        
+                        <label class="block mb-1 text-sm font-medium">शुरुआती गेंदबाज (Initial Bowler)</label>
+                        <input type="text" id="t2Bowler" value="Shaheen" class="w-full p-2 border border-gray-300 rounded-lg" />
+                    </div>
+                    
+                    <button id="startButton" class="w-full py-3 bg-green-600 text-white font-semibold rounded-lg hover:bg-green-700 transition">
+                        मैच शुरू करें (Start Match)
+                    </button>
+                </div>
+            `;
+            
+            // Initial count update
+            const t1RosterNames = document.getElementById('t1RosterNames');
+            const t2RosterNames = document.getElementById('t2RosterNames');
+            
+            // Function to handle dynamic count updates
+            const handleRosterInput = () => {
+                const t1Roster = t1RosterNames.value.split(',').map(p => p.trim()).filter(p => p);
+                const t2Roster = t2RosterNames.value.split(',').map(p => p.trim()).filter(p => p);
+                updateRosterCount('t1Count', t1Roster.length);
+                updateRosterCount('t2Count', t2Roster.length);
+            };
+
+            t1RosterNames.addEventListener('input', handleRosterInput);
+            t2RosterNames.addEventListener('input', handleRosterInput);
+            
+            // Run once on load to show initial status
+            handleRosterInput();
+
+            // Add Event Listener
+            document.getElementById('startButton').addEventListener('click', () => {
+                const t1Name = document.getElementById('t1Name').value;
+                const t2Name = document.getElementById('t2Name').value;
+                const t1RosterText = document.getElementById('t1RosterNames').value;
+                const t2RosterText = document.getElementById('t2RosterNames').value;
+                const t1Striker = document.getElementById('t1Striker').value.trim();
+                const t1NonStriker = document.getElementById('t1NonStriker').value.trim();
+                const t2Bowler = document.getElementById('t2Bowler').value.trim();
+
+                const t1Roster = t1RosterText.split(',').map(p => p.trim()).filter(p => p);
+                const t2Roster = t2RosterText.split(',').map(p => p.trim()).filter(p => p);
+                
+                // New 11-player validation
+                if (t1Roster.length !== 11 || t2Roster.length !== 11) { 
+                    showMessageBox(`कृपया दोनों टीमों के लिए ठीक 11 खिलाड़ियों के नाम दर्ज करें। (वर्तमान में टीम 1: ${t1Roster.length}, टीम 2: ${t2Roster.length})`); 
+                    return; 
+                }
+                
+                // Validate initial players are in their respective rosters
+                if (!t1Roster.includes(t1Striker) || !t1Roster.includes(t1NonStriker)) {
+                    showMessageBox("शुरुआती बल्लेबाज टीम 1 रोस्टर में होने चाहिए।");
+                    return;
+                }
+                if (t1Striker === t1NonStriker) {
+                     showMessageBox("स्ट्राइकर और नॉन-स्ट्राइकर एक ही खिलाड़ी नहीं हो सकते।");
+                    return;
+                }
+                if (!t2Roster.includes(t2Bowler)) {
+                    showMessageBox("शुरुआती गेंदबाज टीम 2 रोस्टर में होना चाहिए।");
+                    return;
+                }
+
+                const initialData = getInitialMatchState(t1Name, t2Name, t1Roster, t2Roster, t1Striker, t1NonStriker, t2Bowler);
+                initialData.match_started = true;
+                updateMatchData(initialData);
+            });
+        }
+
+        function renderScorecardDisplay(data, current) {
+            const strikerStats = data.player_stats[data.current_batsmen.striker] || {};
+            const nonStrikerStats = data.player_stats[data.current_batsmen.non_striker] || {};
+            const bowlerStats = data.bowler_stats[data.current_bowler] || {};
+            
+            const lastOverHtml = data.last_over_runs.map((run, index) => {
+                let color = 'bg-gray-700';
+                let label = run;
+                if (run === '4') color = 'bg-blue-600'; // Note: action is a string here
+                else if (run === '6') color = 'bg-green-600';
+                else if (run === 'W') { color = 'bg-red-600'; label = 'W'; }
+                else if (run === 'Wd') { color = 'bg-yellow-600'; label = 'Wd'; }
+                else if (run === 'Nb') { color = 'bg-yellow-600'; label = 'Nb'; }
+                else if (run === '0') { color = 'bg-gray-700'; label = '0'; }
+                else if (run === '1' || run === '2' || run === '3') { color = 'bg-gray-700'; label = run; }
+                
+                return `<span class="inline-flex items-center justify-center h-6 w-6 rounded-full text-xs font-bold text-white ${color} mx-0.5">
+                            ${label}
+                        </span>`;
+            }).join('');
+
+            return `
+                <div class="bg-gray-900 text-white shadow-2xl rounded-xl p-4 md:p-6 mb-8 border-t-4 border-blue-500">
+                    <!-- 1. Main Score -->
+                    <div class="flex justify-between items-end mb-4 border-b border-gray-700 pb-3">
+                        <div class="flex items-end">
+                            <span class="text-3xl md:text-5xl font-extrabold text-white mr-3">
+                                ${data.current_batting_team} ${current.score}/${current.wickets}
+                            </span>
+                            <span class="text-lg text-yellow-400 font-semibold">
+                                (${current.overs}.${current.balls} Ov)
+                            </span>
+                        </div>
+                        <div class="text-right">
+                            ${data.innings === 2 && current.target ? 
+                                `<p class="text-sm text-gray-400">लक्ष्य (Target): ${current.target}</p>
+                                 <p class="text-lg font-bold text-blue-300">
+                                     ${data.current_batting_team} को ${current.target - current.score} रन चाहिए
+                                 </p>` : 
+                                `<p class="text-lg font-bold text-blue-300">पारी ${data.innings} जारी है</p>`
+                            }
+                        </div>
+                    </div>
+
+                    <!-- 2. Batsmen Stats -->
+                    <div class="grid grid-cols-2 gap-4 mb-4">
+                        <!-- Striker -->
+                        <div class="p-3 rounded-lg bg-gray-800">
+                            <p class="text-sm text-gray-400 flex justify-between items-center">
+                                <span>${data.current_batsmen.striker} (स्ट्राइकर)</span>
+                                <span class="text-yellow-400">★</span>
+                            </p>
+                            <p class="text-2xl font-bold mt-1">
+                                ${strikerStats.runs || 0} <span class="text-base font-normal text-gray-400">(${strikerStats.balls_faced || 0}b)</span>
+                            </p>
+                            <p class="text-xs text-gray-500 mt-1">
+                                4s: ${strikerStats.fours || 0}, 6s: ${strikerStats.sixs || 0} | SR: ${calculateSR(strikerStats.runs, strikerStats.balls_faced)}
+                            </p>
+                        </div>
+                        <!-- Non-Striker -->
+                        <div class="p-3 rounded-lg bg-gray-700">
+                            <p class="text-sm text-gray-400 flex justify-between items-center">
+                                <span>${data.current_batsmen.non_striker} (नॉन-स्ट्राइकर)</span>
+                            </p>
+                            <p class="text-2xl font-bold mt-1">
+                                ${nonStrikerStats.runs || 0} <span class="text-base font-normal text-gray-400">(${nonStrikerStats.balls_faced || 0}b)</span>
+                            </p>
+                            <p class="text-xs text-gray-500 mt-1">
+                                4s: ${nonStrikerStats.fours || 0}, 6s: ${nonStrikerStats.sixs || 0} | SR: ${calculateSR(nonStrikerStats.runs, nonStrikerStats.balls_faced)}
+                            </p>
+                        </div>
+                    </div>
+                    
+                    <!-- 3. Bowler Stats -->
+                    <div class="bg-gray-800 p-3 rounded-lg mb-4">
+                        <p class="text-sm text-gray-400">गेंदबाज (Bowler): <span class="font-semibold text-white">${data.current_bowler}</span></p>
+                        <p class="text-xl font-bold text-blue-400 mt-1">
+                            ${bowlerStats.overs}.${bowlerStats.balls} - ${bowlerStats.runs_conceded || 0} - ${bowlerStats.wickets_taken || 0}
+                        </p>
+                    </div>
+
+                    <!-- 4. Last Over -->
+                    <div class="border-t border-gray-700 pt-3">
+                        <p class="text-sm text-gray-400 mb-2">पिछली 6 गेंदें (Last 6 Balls):</p>
+                        <div class="flex flex-wrap" id="last-over-balls">
+                            ${lastOverHtml}
+                        </div>
+                    </div>
+                </div>
+            `;
+        }
+
+        // FIX: Changed signature to accept 'data' (matchData) instead of individual stats objects
+        function renderStatsTable(data) {
+            const stats = data.player_stats; // Extract required data
+            const bowlerStats = data.bowler_stats; // Extract required data
+
+            const batsmanRows = Object.entries(stats).map(([name, s]) => `
+                <tr class="${s.status === 'Out' ? 'text-gray-500' : 'font-medium'}">
+                    <td class="px-3 py-2 whitespace-nowrap">${name}</td>
+                    <td class="px-3 py-2 whitespace-nowrap">${s.runs} (${s.balls_faced})</td>
+                    <td class="px-3 py-2 whitespace-nowrap">${s.fours}/${s.sixs}</td>
+                    <td class="px-3 py-2 whitespace-nowrap">${calculateSR(s.runs, s.balls_faced)}</td>
+                    <td class="px-3 py-2 whitespace-nowrap">${s.status === 'Out' ? 'Out' : 'Not Out'}</td>
+                </tr>
+            `).join('');
+
+            const bowlerRows = Object.entries(bowlerStats).map(([name, b]) => {
+                const overs = b.overs || 0;
+                const balls = b.balls || 0;
+                const runs = b.runs_conceded || 0;
+                const wickets = b.wickets_taken || 0;
+
+                // Calculate Economy Rate
+                const totalBalls = (overs * 6) + balls;
+                const er = totalBalls > 0 ? (runs / totalBalls * 6).toFixed(2) : '0.00';
+
+                return `
+                    <tr>
+                        <td class="px-3 py-2 whitespace-nowrap font-medium">${name}</td>
+                        <td class="px-3 py-2 whitespace-nowrap">${overs}.${balls}</td>
+                        <td class="px-3 py-2 whitespace-nowrap text-red-600 font-bold">${runs}</td>
+                        <td class="px-3 py-2 whitespace-nowrap text-blue-600 font-bold">${wickets}</td>
+                        <td class="px-3 py-2 whitespace-nowrap">${er}</td>
+                    </tr>
+                `;
+            }).join('');
+
+            return `
+                <div class="bg-white shadow-lg rounded-xl p-4 md:p-6">
+                    <h2 class="text-2xl font-bold mb-4">विस्तृत आँकड़े (Detailed Stats)</h2>
+                    <div class="mb-6">
+                        <!-- FIX: Use data.current_batting_team to get the team name -->
+                        <h3 class="text-xl font-semibold mb-2 text-gray-700">बल्लेबाज (Batsmen) - ${data.current_batting_team}</h3>
+                        <table class="min-w-full divide-y divide-gray-200">
+                            <thead class="bg-gray-50">
+                                <tr>
+                                    <th class="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">खिलाड़ी (Player)</th>
+                                    <th class="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">रन (गेंद)</th>
+                                    <th class="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">4s/6s</th>
+                                    <th class="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">SR</th>
+                                    <th class="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">स्थिति (Status)</th>
+                                </tr>
+                            </thead>
+                            <tbody class="bg-white divide-y divide-gray-200">
+                                ${batsmanRows}
+                            </tbody>
+                        </table>
+                    </div>
+
+                    <div>
+                        <!-- FIX: Use data.current_bowling_team to get the team name -->
+                        <h3 class="text-xl font-semibold mb-2 text-gray-700">गेंदबाज (Bowlers) - ${data.current_bowling_team}</h3>
+                        <table class="min-w-full divide-y divide-gray-200">
+                            <thead class="bg-gray-50">
+                                <tr>
+                                    <th class="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">गेंदबाज (Bowler)</th>
+                                    <th class="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">ओवर</th>
+                                    <th class="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">रन</th>
+                                    <th class="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">विकेट</th>
+                                    <th class="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">ER</th>
+                                </tr>
+                            </thead>
+                            <tbody class="bg-white divide-y divide-gray-200">
+                                ${bowlerRows}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            `;
+        }
+
+        function renderPlayerSelect(role, data) {
+            const isBatsman = role === 'Striker' || role === 'NonStriker';
+            const currentName = isBatsman ? data.current_batsmen[role.toLowerCase()] : data.current_bowler;
+            
+            let availableNames = [];
+            
+            // Logic to select players only from the relevant roster
+            if (isBatsman) {
+                // Batsmen can be any player from the current batting team's roster who is 'Not Out' OR the current batsmen.
+                availableNames = Object.keys(data.player_stats).filter(name => data.player_stats[name].status === 'Not Out' || name === currentName);
+            } else {
+                // Bowlers are any player from the current bowling team's roster (stored in bowler_stats keys)
+                availableNames = Object.keys(data.bowler_stats); 
+            }
+
+            // Ensure current name is in the list just in case of initial load 
+            if (currentName && !availableNames.includes(currentName)) {
+                availableNames.push(currentName);
+            }
+            availableNames.sort(); // Sort for cleaner dropdown
+
+            const options = availableNames.map(name => 
+                `<option value="${name}" ${name === currentName ? 'selected' : ''}>${name} (${role})</option>`
+            ).join('');
+
+            return `
+                <select id="select-${role.toLowerCase()}" class="w-full p-2 border border-gray-300 rounded-lg">
+                    <option value="" disabled>Select ${role}</option>
+                    ${options}
+                </select>
+            `;
+        }
+
+        function renderControls(data) {
+            return `
+                <div class="bg-white shadow-lg rounded-xl p-4 md:p-6 mb-8">
+                    <h2 class="text-2xl font-bold mb-4 text-gray-800">स्कोरिंग नियंत्रण (Scoring Controls)</h2>
+                    <div class="grid grid-cols-4 gap-3 mb-6" id="scoring-buttons">
+                        <!-- Run Buttons -->
+                        <button data-action="0" class="py-3 font-bold rounded-lg text-white transition bg-gray-500 hover:bg-gray-600">0 RUN</button>
+                        <button data-action="1" class="py-3 font-bold rounded-lg text-white transition bg-gray-500 hover:bg-gray-600">1 RUN</button>
+                        <button data-action="2" class="py-3 font-bold rounded-lg text-white transition bg-gray-500 hover:bg-gray-600">2 RUN</button>
+                        <button data-action="3" class="py-3 font-bold rounded-lg text-white transition bg-gray-500 hover:bg-gray-600">3 RUN</button>
+                        <button data-action="4" class="py-3 font-bold rounded-lg text-white transition bg-blue-500 hover:bg-blue-600">4 RUN</button>
+                        <button data-action="6" class="py-3 font-bold rounded-lg text-white transition bg-green-500 hover:bg-green-600">6 RUN</button>
+                        
+                        <!-- Extra/Wicket Buttons -->
+                        <button data-action="W" class="py-3 font-bold rounded-lg text-white bg-red-600 hover:bg-red-700 transition">विकेट (WICKET)</button>
+                        <button data-action="Wide" class="py-3 font-bold rounded-lg text-gray-800 bg-yellow-300 hover:bg-yellow-400 transition">वाइड (WIDE)</button>
+                        <button data-action="NoBall" class="py-3 font-bold rounded-lg text-gray-800 bg-yellow-300 hover:bg-yellow-400 transition">नो बॉल (NO BALL)</button>
+                        
+                        <!-- Utility Button -->
+                        <button id="swap-strike-btn" class="py-3 font-bold rounded-lg text-white bg-indigo-500 hover:bg-indigo-600 transition">स्ट्राइक बदलें (SWAP STRIKE)</button>
+                    </div>
+                    
+                    <!-- Player Management -->
+                    <div class="mt-4 border-t pt-4">
+                        <h3 class="text-lg font-semibold mb-3">खिलाड़ी चयन (Player Selection)</h3>
+                        <div class="grid grid-cols-3 gap-3">
+                            ${renderPlayerSelect('Striker', data)}
+                            ${renderPlayerSelect('NonStriker', data)}
+                            ${renderPlayerSelect('Bowler', data)}
+                        </div>
+                        <p class="text-xs text-gray-500 mt-2">स्ट्राइकर और नॉन-स्ट्राइकर केवल 'नॉट आउट' बल्लेबाजों में से चुने जा सकते हैं। गेंदबाज वर्तमान बॉलिंग टीम के रोस्टर से चुना जाएगा।</p>
+                    </div>
+
+                    <button id="next-innings-btn" class="w-full py-3 mt-6 font-bold rounded-lg text-white bg-purple-600 hover:bg-purple-700 transition">
+                        ${data.innings === 1 ? 'पारी 1 समाप्त / पारी 2 शुरू करें' : 'मैच समाप्त करें (End Match)'}
+                    </button>
+                </div>
+            `;
+        }
+        
+        // 3. Main Rendering Function
+        function renderApp() {
+            const container = document.getElementById('app-container');
+
+            if (!matchData || !userId) {
+                container.innerHTML = '<div class="p-10 text-center text-lg font-semibold">मैच डेटा से कनेक्ट हो रहा है...</div>';
+                return;
+            }
+
+            if (!matchData.match_started) {
+                renderMatchSetup();
+                return;
+            }
+
+            const current = matchData[currentInningsKey()];
+
+            // Main Layout HTML
+            container.innerHTML = `
+                <h1 class="text-3xl font-extrabold text-gray-900 mb-6 text-center">क्रिकेट स्कोरर ऐप (Cricket Scorer App)</h1>
+                <p class="text-xs text-center text-gray-500 mb-4">User ID: ${userId}</p>
+
+                <div class="grid grid-cols-1 lg:grid-cols-3 gap-8 max-w-7xl mx-auto">
+                    <!-- Column 1 & 2: Live Display and Controls -->
+                    <div class="lg:col-span-2">
+                        ${renderScorecardDisplay(matchData, current)}
+                        ${renderControls(matchData)}
+                    </div>
+
+                    <!-- Column 3: Full Stats Table (Now includes Bowler Stats) -->
+                    <div class="lg:col-span-1">
+                        <!-- FIX: Passing the full matchData object now -->
+                        ${renderStatsTable(matchData)}
+                    </div>
+                </div>
+            `;
+            
+            // --- Attach Event Listeners (Must run after innerHTML is set) ---
+
+            // Scoring Buttons
+            document.querySelectorAll('#scoring-buttons button').forEach(button => {
+                const action = button.getAttribute('data-action');
+                if (action) {
+                    // Wicket needs special handling
+                    if (action === 'W') {
+                        button.addEventListener('click', handleWicket);
+                    } else {
+                        button.addEventListener('click', () => handleScoringAction(action));
+                    }
+                }
+            });
+
+            // Utility Buttons
+            document.getElementById('swap-strike-btn').addEventListener('click', () => {
+                updateMatchData(swapStrikers({ ...matchData }));
+            });
+            document.getElementById('next-innings-btn').addEventListener('click', handleNextInnings);
+            
+            // Player Selects
+            ['striker', 'nonstriker', 'bowler'].forEach(role => {
+                const selectElement = document.getElementById(`select-${role}`);
+                if (selectElement) {
+                    selectElement.addEventListener('change', (e) => {
+                        let data = { ...matchData };
+                        const newName = e.target.value;
+
+                        if (role === 'striker' || role === 'nonstriker') {
+                            const otherRole = role === 'striker' ? 'non_striker' : 'striker';
+                            const otherBatsman = data.current_batsmen[otherRole];
+                            
+                            // VALIDATION CHECK: Striker and Non-Striker cannot be the same
+                            if (newName === otherBatsman) {
+                                console.error("ERROR: Striker and Non-Striker cannot be the same player.");
+                                // Revert selection
+                                e.target.value = data.current_batsmen[role]; 
+                                showMessageBox("गलती: स्ट्राइकर और नॉन-स्ट्राइकर एक ही खिलाड़ी नहीं हो सकते।");
+                                return;
+                            }
+                            // FINAL check: If the outgoing batsman was out, the new selection must be marked as Not Out
+                            const outgoingBatsman = data.current_batsmen[role];
+                            if(data.player_stats[outgoingBatsman].status === 'Out') {
+                                // The newly selected player takes the field.
+                                if(data.player_stats[newName]) {
+                                    data.player_stats[newName].status = 'Not Out';
+                                }
+                            }
+
+                            data.current_batsmen[role] = newName;
+
+                        } else {
+                            // Bowler Selection
+                            data.current_bowler = newName;
+                            // Bowler stats are already initialized in getInitialMatchState/handleNextInnings
+                        }
+                        updateMatchData(data);
+                    });
+                }
+            });
+        }
+
+        // Initialize the app on window load
+        window.onload = setupFirebase;
+
+    </script>
+</body>
+</html>
